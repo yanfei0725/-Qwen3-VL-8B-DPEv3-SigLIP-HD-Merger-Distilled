@@ -12,6 +12,24 @@
 
 ---
 
+## 基于 DPE v3
+
+本模型是在 **[`hongruijia/Qwen3_VL_8B_Instruct_DPE_v3`](https://huggingface.co/hongruijia/Qwen3_VL_8B_Instruct_DPE_v3)**
+（*DPE v3*，commit `f1cd2c34`）之上改进得到的。8B 语言主干、tokenizer、4 个 merger 模块全部沿用，
+只改了两处：
+
+| | |
+|---|---|
+| 基座 checkpoint | `hongruijia/Qwen3_VL_8B_Instruct_DPE_v3` |
+| 视觉编码器 | SigLIP2-so400m → **SigLIP-HD**（327 个张量） |
+| 投影层 | 4 个 merger **重新蒸馏**（可训 160.5M） |
+| 语言主干 | **原样不动**——发布权重里没有 LoRA、没有微调 |
+
+本仓库的一切都是 DPE v3 之上的增量，不是一个新基座。若上游发布新版 DPE v3，
+重跑 `scripts/swap_vision_siglip_hd.py` + `scripts/apply_and_eval.py` 即可迁移。
+
+---
+
 ## 一句话结论
 
 Qwen3-VL-8B 的视觉塔本身就是一套 SigLIP2-so400m。我们把它的权重换成了

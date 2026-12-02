@@ -12,6 +12,23 @@
 
 ---
 
+## Based on DPE v3
+
+This model is a derivative of **[`hongruijia/Qwen3_VL_8B_Instruct_DPE_v3`](https://huggingface.co/hongruijia/Qwen3_VL_8B_Instruct_DPE_v3)**
+(*DPE v3*, commit `f1cd2c34`). We keep its 8B LLM, tokenizer and the 4 merger modules — and change exactly two things:
+
+| | |
+|---|---|
+| Base checkpoint | `hongruijia/Qwen3_VL_8B_Instruct_DPE_v3` |
+| Encoder replaced | SigLIP2-so400m → **SigLIP-HD** (327 tensors) |
+| Projector | the 4 mergers are **re-distilled** (160.5 M trainable) |
+| LLM | **untouched** — no LoRA, no fine-tuning in the released weights |
+
+Everything in this repo is a delta on top of DPE v3, not a new base model. If DPE v3 is updated upstream,
+re-run `scripts/swap_vision_siglip_hd.py` + `scripts/apply_and_eval.py` against the new snapshot.
+
+---
+
 ## TL;DR
 
 Qwen3-VL-8B's vision tower is a SigLIP2-so400m stack. We replaced its weights with
