@@ -1,0 +1,12 @@
+# PyTorch: install the build matching your accelerator, e.g.
+#   ROCm 7.x : pip install torch --index-url https://download.pytorch.org/whl/rocm7.0
+#   CUDA 12x : pip install torch --index-url https://download.pytorch.org/whl/cu126
+torch>=2.6
+transformers>=4.57
+accelerate>=1.0
+peft>=0.13
+safetensors>=0.4
+huggingface_hub>=0.25
+pillow>=10.0
+numpy>=1.26
+pyarrow>=15.0        # only needed by scripts/build_docvqa.py
