@@ -1,6 +1,8 @@
 # Qwen3-VL-8B-DPEv3 · SigLIP-HD · Merger-Distilled
 
-**Swapping Qwen3-VL's vision tower for SigLIP-HD, and re-aligning the projector with feature distillation — no LLM in the training loop.**
+**Swapping Qwen3-VL's vision tower for SigLIP-HD, re-aligning the projector, and exploring CE/LoRA follow-ups — plus the recommended inference stack that beats the native model.**
+
+> **Recommended stack (2026-12-03):** the best measured result is **not** the tower swap. It is the untouched community DPE v3 snapshot + a LoRA adapter and 36-layer residual add-on — **0.755 vs 0.735 native**, zero regression. See [CE_MERGER.md](docs/CE_MERGER.md). The SigLIP-HD swap below is kept as a reproducible research line.
 
 <p>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache--2.0-blue"></a>
@@ -22,7 +24,7 @@ This model is a derivative of **[`hongruijia/Qwen3_VL_8B_Instruct_DPE_v3`](https
 | Base checkpoint | `hongruijia/Qwen3_VL_8B_Instruct_DPE_v3` |
 | Encoder replaced | SigLIP2-so400m → **SigLIP-HD** (327 tensors) |
 | Projector | the 4 mergers are **re-distilled** (160.5 M trainable) |
-| LLM | **untouched** — no LoRA, no fine-tuning in the released weights |
+| LLM | untouched in the **feature-distillation** stage; later CE / LoRA SFT lines are documented separately in [CE_MERGER.md](docs/CE_MERGER.md) |
 
 Everything in this repo is a delta on top of DPE v3, not a new base model. If DPE v3 is updated upstream,
 re-run `scripts/swap_vision_siglip_hd.py` + `scripts/apply_and_eval.py` against the new snapshot.
@@ -42,10 +44,16 @@ the space the frozen 8B LLM expects.
 | Naive swap, no alignment | feature cos **0.16**, reads `1,284.50` as **`SGD 2`** |
 | Pure merger regression, synthetic data, 500 steps | cos 0.53, features squashed (std ratio 0.67) — **failed** |
 | End-to-end (merger + LoRA, 200 steps) | reads order no. and amount, but overfits synthetic vocabulary |
-| **Feature distillation, real docs, 2000 steps** | **cos 0.62+ / std ratio 1.00** — see [Results](#results) |
+| Feature distillation, real docs | cos ≈ 0.608 plateau; align-only checkpoint scores **0.093** on the 17-question suite |
+| CE-trained gated merger (50 steps) | **0.326** — chain validated, does not forget VQA, but below v5 LoRA |
+| LoRA SFT on the swapped tower (v5) | **0.554** — best of the swapped-tower branch |
+| **Native DPE v3 + v5 add-on layers** | **0.755** — recommended, zero regression over native 0.735 |
 
 The interesting part is not the swap. It is that **the LLM does not need to be in the alignment loop at all**,
 and that on Windows/ROCm most of the “slow training” is kernel recompilation, not compute.
+The decisive finding came later: on this 17-question suite, **not swapping the tower and only adding a
+LoRA + residual add-on beats both the official and community baselines**. Details in
+[CE_MERGER.md](docs/CE_MERGER.md).
 
 ---
 
@@ -79,16 +87,20 @@ So the projector has to be re-taught. That is what this repo does.
 | 250 | 0.588 | 0.859 |
 | 500 | 0.612 | 0.871 |
 | 750 | 0.622 | 1.007 |
-| 2000 | _pending_ | _pending_ |
+| 1400 | 0.608 | plateau — did not improve |
 
 `std ratio` is the metric that killed our first attempt: a plain MSE + cosine objective happily shrinks the
 student's feature scale (ratio 0.67), which lowers MSE while destroying information. Adding an explicit
-variance term fixed it (ratio → 1.00).
+variance term fixed it (ratio → 1.00). Cosine then plateaued near 0.608; **feature alignment alone never
+taught the frozen LLM to read the new visual tokens** (align-only checkpoint: 0.093). That is why the
+downstream CE and LoRA lines exist — see [CE_MERGER.md](docs/CE_MERGER.md).
 
 ### OCR / JSON output
 
-_Pending final checkpoint._ The evaluation protocol is fixed and in `scripts/apply_and_eval.py`:
-before/after transcription on two held-out images, plus the strict-JSON channel in `scripts/infer_json.py`.
+Measured on a 17-question / 10-category suite (synthetic OCR, white-background acceptance, real scanned
+fields and QA, no-text negatives, general VQA, multi-image and video frames). The recommended stack —
+native DPE v3 + v5 add-on layers — scores **0.755** (white-background acceptance 0.834 → 1.000, all other
+categories unchanged). Evaluation scripts: `scripts/apply_and_eval.py` and `scripts/infer_json.py`.
 
 ---
 
@@ -190,7 +202,9 @@ out = model.generate(**inputs, max_new_tokens=256, do_sample=False,
 | Time | **2.21 s/step ≈ 74 min** |
 | VRAM | < 3 GB |
 
-No synthetic captions, no human labels, no LLM forward pass.
+This table describes the **align2 feature-distillation stage only**. No synthetic captions, no human labels,
+no LLM forward pass *in that stage*. The later CE/LoRA lines (which do use an LLM forward pass and synthetic
+data) are documented in [CE_MERGER.md](docs/CE_MERGER.md).
 
 ---
 
@@ -217,10 +231,27 @@ even if you project it, the LLM has never seen SigLIP space. Align to the 4096-d
 
 ---
 
+## CE training and the add-on stack (2026-12-03)
+
+The feature-distillation line above is **not the end of the story**. Two follow-ups were measured on the
+same 17-question suite; both, along with their full numbers, are in **[docs/CE_MERGER.md](docs/CE_MERGER.md)**:
+
+1. **CE-trained GatedResidualMerger** — cross-entropy on answer tokens instead of feature imitation,
+   with a zero-initialised SwiGLU residual so the merger starts element-wise identical to native. A
+   ViT-block cache bypasses the broken convolution backward on Windows ROCm (50 steps in 123 s,
+   2.5 s/step). Result **0.326**: the chain is validated and VQA is not forgotten, but it does not beat
+   v5 LoRA (0.554). 150 steps overfit (0.279); CE-50 stacked on v5 interfered (0.365).
+2. **Recommended: native DPE v3 + v5 add-on layers** — keep the community snapshot byte-for-byte and
+   overlay only a LoRA adapter + 36-layer residual gains. **0.755 vs 0.735 native**, the only measured
+   zero-regression gain. The r400 MLP is deliberately *not* loaded: it rewrites all 24 merger keys and is
+   a replacement, not an add-on.
+
 ## Negative results (also part of the repo)
 
 - **End-to-end LoRA** (frozen towers + merger + LoRA r16, CE loss, 600 synthetic images, 200 steps) recovers OCR
   but memorizes the synthetic vocabulary. It works, it is just expensive: 3.8 s/sample vs 0.28 s/sample here.
+- **Feature alignment alone plateaus** at cos ≈ 0.608 and scores 0.093 end-to-end — matching teacher
+  features is not the same as teaching the LLM to read them.
 - **Liger Kernel** on this stack: 8.69 → 8.69 tok/s. **Zero gain.** Decode is bound by per-layer dispatch
   (≈142 GB/s effective, 1/6 of the card's peak), not by elementwise kernel granularity.
 - **AITER / Composable Kernel / FlashAttention-CK / vLLM** are all unavailable on Windows ROCm. On Linux they
@@ -236,13 +267,17 @@ even if you project it, the LLM has never seen SigLIP space. Align to the 4096-d
 scripts/
   swap_vision_siglip_hd.py   # weight transplant (conv3d ÷2, pos interp, qkv concat)
   merger_variants.py         # PixelShuffle / GatedResidual mergers, load_mergers()
-  train_align2.py            # feature distillation (this repo's main training script)
+  train_align2.py            # feature distillation (the original line)
+  train_merger_ce.py         # CE-merger training, naive path
+  train_merger_ce_cached.py  # CE-merger training, ViT-block-cache path (the working one)
+  probe_vit_cache.py         # cache -> merger -> LLM chain verification (4 checks)
   build_docvqa.py            # DocVQA -> scene-grouped image-text pairs
   apply_and_eval.py          # bake mergers into a checkpoint + before/after OCR
   infer_json.py              # strict JSON inference channel
 docs/
   ALIGNMENT.md               # the failed attempts, with numbers
   ENGINEERING.md             # ROCm / Windows specifics
+  CE_MERGER.md               # CE/LoRA follow-ups + the 0.755 recommended stack
 ```
 
 ### Weights

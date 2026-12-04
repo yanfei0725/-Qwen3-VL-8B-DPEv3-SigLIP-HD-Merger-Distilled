@@ -14,6 +14,15 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLVisionPatchMerger
+
+# Qwen3-VL 的 4 个 merger：主 merger + 3 个 deepstack merger（与 align2 ckpt 的 24 keys 对应）
+MERGER_PATHS = (
+    "model.visual.merger",
+    "model.visual.deepstack_merger_list.0",
+    "model.visual.deepstack_merger_list.1",
+    "model.visual.deepstack_merger_list.2",
+)
 
 
 def pixel_shuffle_perm(merge_size: int = 2, channels: int = 1152) -> torch.Tensor:
@@ -90,7 +99,12 @@ class GatedResidualMerger(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base_out = self.base(x)
-        h = self.norm(x).reshape(-1, self._d_in)          # 与原生一致的归一化后特征
+        # 必须与原生 PatchMerger 的 norm 口径一致：
+        # use_postshuffle_norm=True 时 norm 是 LayerNorm(4*C)，要先 view 再 norm。
+        if getattr(self.base, "use_postshuffle_norm", False):
+            h = self.norm(x.reshape(-1, self._d_in))
+        else:
+            h = self.norm(x).reshape(-1, self._d_in)
         delta = self.down(F.silu(self.gate(h)) * self.up(h))
         return base_out + delta
 
@@ -105,13 +119,85 @@ def param_count(m: nn.Module) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Helper used by the README quickstart.
+# 主线接线 helper：必须在 align2 权重 load_state_dict 之后调用
 # ---------------------------------------------------------------------------
-def load_mergers(model, path, dtype=None):
-    """Load distilled mergers saved as {'model.visual.merger.*': tensor, ...}."""
-    import torch as _torch
-    sd = _torch.load(path, map_location="cpu")
-    if dtype is not None:
-        sd = {k: v.to(dtype) for k, v in sd.items()}
-    missing, unexpected = model.load_state_dict(sd, strict=False)
-    return len(sd) - len(unexpected), missing
+def install_merger_variant(model, variant="base", expand=8192, hidden_size=1152,
+                           out_hidden_size=4096, merge_size=2, verbose=True):
+    """把 Qwen3VLForConditionalGeneration 的 4 个 PatchMerger 换成指定变体。
+
+    variant:
+      base            -> 不动（默认）
+      pixel_shuffle   -> 等价布局重构（零新增容量，仅作结构对齐实验）
+      gated_residual  -> 原生 merger + zero-init SwiGLU 残差（真新增容量）
+
+    返回 [(path, module), ...]，供后续解冻 / 保存权重使用。
+    """
+    if variant == "base":
+        return []
+    if variant not in ("pixel_shuffle", "gated_residual"):
+        raise ValueError("unknown merger variant: %s" % variant)
+
+    installed = []
+    for path in MERGER_PATHS:
+        try:
+            base = model.get_submodule(path)
+        except AttributeError:
+            if verbose:
+                print("[merger] skip missing:", path, flush=True)
+            continue
+        if not isinstance(base, Qwen3VLVisionPatchMerger):
+            if verbose:
+                print("[merger] skip non-PatchMerger:", path, type(base).__name__, flush=True)
+            continue
+
+        ref_p = next(base.parameters())
+        dev, dt = ref_p.device, ref_p.dtype
+        if variant == "pixel_shuffle":
+            new = PixelShuffleMerger(hidden_size, out_hidden_size, merge_size,
+                                     use_postshuffle_norm=base.use_postshuffle_norm)
+            # 先继承原生（含 align2）权重，再做 fc1 输入列等价置换
+            new.load_state_dict(base.state_dict(), strict=False)
+            new.to_pixel_shuffle_layout()
+        else:
+            new = GatedResidualMerger(base, hidden_size=hidden_size, expand=expand,
+                                      out_hidden_size=out_hidden_size, merge_size=merge_size)
+        new = new.to(device=dev, dtype=dt)
+
+        parent_path, _, child = path.rpartition(".")
+        parent = model.get_submodule(parent_path)
+        if child.isdigit():
+            parent[int(child)] = new
+        else:
+            setattr(parent, child, new)
+        installed.append((path, new))
+
+    if verbose:
+        print("[merger] installed %s x%d (paths=%s)" %
+              (variant, len(installed), [p for p, _ in installed]), flush=True)
+    return installed
+
+
+def collect_gated_state(installed):
+    """只导出 gate/up/down 分支权重；base merger 权重仍由 align2 ckpt 负责。"""
+    out = {}
+    for path, mod in installed:
+        if not isinstance(mod, GatedResidualMerger):
+            continue
+        for k, v in mod.state_dict().items():
+            if k.startswith(("gate.", "up.", "down.")):
+                out[path + "." + k] = v.detach().cpu()
+    return out
+
+
+def unfreeze_gated(installed, extra_log=True):
+    """peft 包装后会冻结所有非 LoRA 参数，需在 optimizer 收集前调用。"""
+    params = []
+    for _, mod in installed:
+        if isinstance(mod, GatedResidualMerger):
+            for p in (mod.gate.weight, mod.up.weight, mod.down.weight):
+                p.requires_grad_(True)
+                params.append(p)
+    if extra_log and params:
+        print("gated merger unfrozen: %.3fM params" %
+              (sum(p.numel() for p in params) / 1e6), flush=True)
+    return params
